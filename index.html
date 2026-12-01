@@ -379,6 +379,8 @@ body.deep .deep-badge { display: block; }
 
 /* Schermata d'apertura: copre la mappa finché la posizione buona non è pronta */
 /* Copertina: COLUMBUS grande e dorato su una rosa dei venti tenue, che si assesta come un ago che trova il nord. */
+#map .mapboxgl-canvas { transition: opacity .17s ease; }
+#map.hop .mapboxgl-canvas { opacity: .15; }
 #splash { position: absolute; inset: 0; z-index: 8; overflow: hidden; display: flex; align-items: center; justify-content: center; transition: opacity 1s ease;
   background: radial-gradient(circle at 50% 46%, #141824 0%, #0A0D14 48%, #05070B 100%); }
 #splash.gone { opacity: 0; pointer-events: none; }
@@ -583,6 +585,7 @@ body.deep .deep-badge { display: block; }
     <div class="scroll">
       <div class="opt-row"><div><b>Mappa</b><small>Satellite: foto vere di edifici, verde, acqua e strade.</small></div><div class="seg" id="optSat"><button data-v="std">Classica</button><button data-v="sat">Satellite</button></div></div>
       <div class="opt-row"><div><b>Vista</b><small>2D: mappa dall'alto, senza palazzi in rilievo.</small></div><div class="seg" id="optView"><button data-v="3d">3D</button><button data-v="2d">2D</button></div></div>
+      <div class="opt-row"><div><b>Alberi 3D</b><small>Più belli ma più pesanti: con gli alberi la mappa si carica più lentamente.</small></div><div class="seg" id="optTrees"><button data-v="on">Sì</button><button data-v="off">No</button></div></div>
       <div class="opt-row"><div><b>Filo d'oro attraverso i palazzi</b><small>In 3D, dove un edificio copre il percorso il filo d'oro resta visibile in trasparenza.</small></div><div class="seg" id="optXray"><button data-v="on">Sì</button><button data-v="off">No</button></div></div>
       <div class="opt-row"><div><b>Come ti muovi</b><small>Si cambia anche nell'anteprima di ogni percorso.</small></div><div class="seg" id="optMode"><button data-v="driving">Auto</button><button data-v="walking">A piedi</button></div></div>
       <div class="opt-row"><div><b>Voce</b><small>Scegli la voce delle indicazioni.</small></div><button class="small-btn" id="optVoice">Apri</button></div>
@@ -625,6 +628,7 @@ body.deep .deep-badge { display: block; }
           <li>Sestante: sfumatura morbida al posto dell'ombra tagliata</li>
           <li>Copertina: COLUMBUS grande e dorato tra due lunghi filetti, su una rosa dei venti che si assesta verso nord</li>
           <li>Ottimizzazione: onda disegnata da uno shader, mappa a risoluzione 2×, ombre più leggere in guida, molto meno lavoro a ogni fotogramma</li>
+          <li>Caricamento più rapido: salto diretto (con dissolvenza) verso i luoghi lontani, alberi 3D facoltativi</li>
           <li>Freccia stabile in guida e mappa che ruota senza scatti; tolta la notte fonda (di notte resta la notte)</li>
         </ul>
       </div>
@@ -804,7 +808,7 @@ window.addEventListener('DOMContentLoaded', () => {
   // ---------- Stato ----------
   const LAST_POS = load('columbus-last-pos', null); // ultima posizione buona vista su questo telefono
   const START = Array.isArray(LAST_POS) && LAST_POS.length === 2 ? LAST_POS : DEFAULT_CENTER;
-  const state = { satellite: load('columbus-satellite', false), view2d: load('columbus-view-2d', false), xray: load('columbus-xray', true), mode: load('columbus-mode', 'driving') === 'walking' ? 'walking' : 'driving', phase: 'browse', origin: START, dest: null, routes: [], sel: 0, sim: null, orbit: null, section: 0, lightMode: load('columbus-light', 'auto'), glare: {}, logMonth: null, sample: null, saved: false };
+  const state = { trees: load('columbus-trees', false), satellite: load('columbus-satellite', false), view2d: load('columbus-view-2d', false), xray: load('columbus-xray', true), mode: load('columbus-mode', 'driving') === 'walking' ? 'walking' : 'driving', phase: 'browse', origin: START, dest: null, routes: [], sel: 0, sim: null, orbit: null, section: 0, lightMode: load('columbus-light', 'auto'), glare: {}, logMonth: null, sample: null, saved: false };
   const SECTIONS = ['NAVIGA', 'ROTTE', 'DIARIO'];
 
   // ---------- Utilità ----------
@@ -900,7 +904,8 @@ window.addEventListener('DOMContentLoaded', () => {
   // foto satellitari vere, con strade, nomi e luoghi sopra).
   function styleUrl() { return state.satellite ? 'mapbox://styles/mapbox/standard-satellite' : 'mapbox://styles/mapbox/standard'; }
   // (Le facciate 3D con le finestre sono tolte: a Roma non comparivano e caricavano un modulo pesante.)
-  function baseConfig() { return { lightPreset: 'night', showPointOfInterestLabels: true }; }
+  // Alberi 3D spenti di base: sono centinaia di modelli per quartiere e rallentano molto il caricamento.
+  function baseConfig() { return { lightPreset: 'night', showPointOfInterestLabels: true, show3dTrees: !!state.trees }; }
   mapboxgl.accessToken = token;
   let map;
   try {
@@ -1184,6 +1189,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const mark = (sel, val) => document.querySelectorAll(sel + ' button').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.v || b.dataset.mode) === val)));
     mark('#optView', state.view2d ? '2d' : '3d');
     mark('#optSat', state.satellite ? 'sat' : 'std');
+    mark('#optTrees', state.trees ? 'on' : 'off');
     const mb = document.getElementById('mapBtn');
     if (mb) { mb.setAttribute('aria-pressed', String(state.satellite)); mb.setAttribute('aria-label', state.satellite ? 'Mappa classica' : 'Mappa satellite'); }
     mark('#optXray', state.xray ? 'on' : 'off');
@@ -1192,6 +1198,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   document.querySelectorAll('#optView button').forEach((b) => b.onclick = () => setView2d(b.dataset.v === '2d'));
   document.querySelectorAll('#optSat button').forEach((b) => b.onclick = () => setSatellite(b.dataset.v === 'sat'));
+  document.querySelectorAll('#optTrees button').forEach((b) => b.onclick = () => { state.trees = b.dataset.v === 'on'; store('columbus-trees', state.trees); setBasemap('show3dTrees', state.trees); paintOptions(); });
   function setSatellite(v) {
     if (v === state.satellite) return;
     state.satellite = v; store('columbus-satellite', v); paintOptions();
@@ -1269,8 +1276,19 @@ window.addEventListener('DOMContentLoaded', () => {
   beaconEl.className = 'beacon';
   const beacon = new mapboxgl.Marker({ element: beaconEl, anchor: 'bottom' });
 
+  // Spostamenti della mappa: se la meta è lontana niente "volo" (allontanarsi e riavvicinarsi costringe
+  // a scaricare decine di tessere che servono per un istante): breve dissolvenza e salto diretto.
+  // Se è vicina, scorrimento morbido.
+  function moveTo(cam, duration) {
+    const c = map.getCenter(), z = map.getZoom();
+    const far = dist([c.lng, c.lat], cam.center) > 1500 || Math.abs(z - cam.zoom) > 3;
+    if (!far) { map.easeTo(Object.assign({}, cam, { duration })); return; }
+    const el = map.getContainer();
+    el.classList.add('hop');
+    setTimeout(() => { map.jumpTo(cam); requestAnimationFrame(() => el.classList.remove('hop')); }, reduceMotion ? 0 : 170);
+  }
   function browseCamera(duration = 1800) {
-    map.flyTo({ center: state.origin, zoom: 15.6, pitch: P(60), bearing: -20, padding: { top: 120, bottom: 240, left: 0, right: 0 }, duration });
+    moveTo({ center: state.origin, zoom: 15.6, pitch: P(60), bearing: -20, padding: { top: 120, bottom: 240, left: 0, right: 0 } }, Math.min(duration, 1000));
   }
   // Posizione seguita in continuo. Direzione della freccia:
   // la direzione di marcia del GPS (da fermo resta l'ultima). Nessuna richiesta di permessi extra.
@@ -2144,9 +2162,11 @@ window.addEventListener('DOMContentLoaded', () => {
     pin.setLngLat(pl.coord).addTo(map);
     requestAnimationFrame(() => {
       const { padding } = freePadding($('#place .head'), $('#place .place-card'));
-      map.flyTo({ center: pl.coord, zoom: 16.4, pitch: P(60), bearing: map.getBearing(), padding, duration: 1600 });
+      // Un po' meno inclinata di prima: all'orizzonte servono meno tessere.
+      moveTo({ center: pl.coord, zoom: 16.3, pitch: P(52), bearing: map.getBearing(), padding }, 1000);
       // A volo finito l'edificio è sullo schermo: lo ricordiamo per la luce della destinazione.
-      map.once('moveend', () => { if (state.phase === 'place' && state.place === pl) setTimeout(() => rememberDestBuilding(pl.coord, pl), 300); });
+      // A mappa ferma e tessere caricate l'edificio è sullo schermo: lo ricordiamo per la luce della destinazione.
+      map.once('moveend', () => map.once('idle', () => { if (state.phase === 'place' && state.place === pl) rememberDestBuilding(pl.coord, pl); }));
       liftMapControls($('#place .place-card'));
     });
   }
