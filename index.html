@@ -667,6 +667,10 @@ body.deep .deep-badge { display: block; }
       <div class="opt-row"><div><b>Filo d'oro attraverso i palazzi</b><small>In 3D, dove un edificio copre il percorso il filo d'oro resta visibile in trasparenza.</small></div><div class="seg" id="optXray"><button data-v="on">Sì</button><button data-v="off">No</button></div></div>
       <div class="opt-row"><div><b>Come ti muovi</b><small>Si cambia anche nell'anteprima di ogni percorso.</small></div><div class="seg" id="optMode"><button data-v="driving">Auto</button><button data-v="walking">A piedi</button></div></div>
       <div class="opt-row"><div><b>Voce</b><small>Scegli la voce delle indicazioni.</small></div><button class="small-btn" id="optVoice">Apri</button></div>
+      <div class="kicker" style="margin-top:22px">Jarvis intelligente · Claude</div>
+      <p class="muted" style="margin-top:6px" id="claudeState"></p>
+      <div class="key-row"><input id="claudeKey" placeholder="Chiave API Anthropic (sk-ant-…)" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="small-btn" id="claudeSave">Salva</button></div>
+      <p class="muted" style="font-size:12px">La chiave resta solo su questo telefono. Le domande a Jarvis e lo stato del viaggio vengono inviati ad Anthropic per la risposta.</p>
     </div>
   </div>
   <div class="overlay" id="voiceOverlay" hidden>
@@ -698,6 +702,7 @@ body.deep .deep-badge { display: block; }
           <li>L'orb in guida (in basso a sinistra): avvisa di incidenti, chiusure, traffico, percorsi più veloci, arrivo che cambia, pioggia all'arrivo, sole basso</li>
           <li>Toccandola si apre la schermata Jarvis: niente mappa, solo l'orb, la prossima manovra, l'arrivo e il limite di velocità</li>
           <li>Con il microfono acceso si chiama a voce: "Jarvis, quanto manca?", "Jarvis, c'è un benzinaio?", "Jarvis, sì"</li>
+          <li>Jarvis intelligente: con la chiave Anthropic risponde Claude Opus 5.5 a qualsiasi domanda e agisce (tappe, percorsi più veloci, nuova destinazione)</li>
         </ul>
       </div>
       <div class="stage-item">
@@ -2877,6 +2882,7 @@ window.addEventListener('DOMContentLoaded', () => {
     return s.r.duration * (p.total - s.t) / p.total;
   }
   function jvReset(s) {
+    ai.messages = []; ai.found.clear(); ai.places.clear(); ai.candidate = null; ai.lastAlerts = [];
     jarvis.said.clear(); jarvis.queue = []; jarvis.pending = null; jarvis.lastAlert = 0; jarvis.last = 0;
     jarvis.eta = Date.now() + s.r.duration * 1000; jarvis.lastCheck = performance.now(); jarvis.lastWeather = performance.now() - 15 * 60000 + 15000;
     jarvis.glare = state.mode === 'driving' ? analyzeGlare(s.r, new Date()) : null;
@@ -2919,6 +2925,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const cur = s.p.steps[s.hudK || 1], toTurn = cur ? cur.at - s.t : Infinity, v = Math.max(3, s.speed || 8);
     if (a.prio < 3 && (now - jarvis.lastAlert < 25000 || toTurn < Math.max(120, v * 9))) return;
     jarvis.queue.shift(); jarvis.said.add(a.id);
+    ai.lastAlerts.push(fmtHM(new Date()) + ' ' + a.text); if (ai.lastAlerts.length > 6) ai.lastAlerts.shift();
     showAlert(a);
   }
   function showAlert(a) {
@@ -2952,7 +2959,7 @@ window.addEventListener('DOMContentLoaded', () => {
     jarvis.state = st;
     $('#jarvis').dataset.state = st;
     const m = $('#orbMini'); m.classList.toggle('alert', st === 'alert' || st === 'speak'); m.classList.toggle('listen', st === 'listen');
-    $('#jvState').textContent = st === 'listen' ? 'Ti ascolto' : jarvis.mic ? 'Di\' "Jarvis"' : 'Microfono spento';
+    $('#jvState').textContent = st === 'listen' ? 'Ti ascolto' : st === 'think' ? 'Ci penso' : jarvis.mic ? 'Di\' "Jarvis"' : 'Microfono spento';
   }
   // "Come va?": arrivo, traffico, segnalazioni.
   function jvStatus() {
@@ -3049,11 +3056,13 @@ window.addEventListener('DOMContentLoaded', () => {
     return null;
   }
   // ---- Comandi a voce, dopo "Jarvis" ----
-  function jvCommand(raw) {
+  function jvCommand(raw, localOnly) {
     const t = fold(raw).replace(/[.,!?;:"«»]/g, ' ').replace(/\s+/g, ' ').trim();
     if (!t) { jvCaption('Dimmi.', false); return; }
     if (jarvis.pending && /(^| )(si|ok|va bene|vai|prendilo|accetto|certo|fallo|d'accordo)( |$)/.test(t)) return jvAnswer(true);
     if (jarvis.pending && /(^| )(no|lascia|annulla|non serve|resta|lascia stare)( |$)/.test(t)) return jvAnswer(false);
+    // Con Claude attivo, tutto il resto lo capisce lui (domande libere, richieste composte).
+    if (ai.key && !localOnly) return jvAsk(raw);
     // Domande sul viaggio (l'ordine conta: prima le più specifiche).
     if (/incident|sinistr|lavori|cantier|chius|segnalaz|problem|ostacol|pericol|blocc|deviaz/.test(t)) return jvIncidents();
     if (/traffic|coda|code\b|rallent|ingorg|intasat/.test(t)) return jvTraffic();
@@ -3118,22 +3127,219 @@ window.addEventListener('DOMContentLoaded', () => {
     const s = state.sim; if (!s) return;
     jvCaption('Cerco ' + cat.title.toLowerCase() + ' sul percorso…', false);
     try {
-      const route = encodePolyline6(routeAhead(s));
-      const ids = await categoryIdsFor(cat);
-      let feats = [];
-      for (const id of ids) {
-        const res = await fetch('https://api.mapbox.com/search/searchbox/v1/category/' + encodeURIComponent(id) + '?language=it&limit=10&sar_type=isochrone&route_geometry=polyline6&time_deviation=' + SAR_DETOUR_MIN + '&route=' + encodeURIComponent(route) + '&access_token=' + token);
-        if (!res.ok) continue;
-        feats = (await res.json()).features || [];
-        if (feats.length) break;
-      }
-      const items = feats.map((f) => { const pl = placeFromFeature(f), w = alongRoute(s, pl.coord); return Object.assign(pl, { ahead: w.at - s.t, detour: Math.max(1, Math.round((2 * w.off) / 8.3 / 60)) }); })
-        .filter((x) => x.ahead > 60).sort((a, b) => a.ahead - b.ahead);
-      const best = items[0];
+      const best = (await searchAlong(cat))[0];
       if (!best) return jvSay('Non trovo ' + cat.title.toLowerCase() + ' entro ' + SAR_DETOUR_MIN + ' minuti di deviazione.');
       showAlert({ id: 'find' + Date.now(), prio: 3, text: 'Il più vicino è ' + best.name + ', tra ' + spoken(nice(best.ahead)) + ', circa ' + best.detour + (best.detour === 1 ? ' minuto' : ' minuti') + ' in più. Aggiungo la tappa?',
         yes: () => addStop(best), no: () => {} });
     } catch (e) { jvSay('Ora non riesco a cercare.'); }
+  }
+  // ---------- Jarvis con Claude (fase 2) ----------
+  // Le domande libere ("Jarvis, …") vanno a Claude Opus 5.5 con un riassunto aggiornato del viaggio;
+  // per agire (tappe, percorsi, destinazione, voce, schermata) Claude usa gli strumenti qui sotto,
+  // eseguiti dalla pagina. La chiave sta solo su questo telefono. Senza chiave restano i comandi locali.
+  const CLAUDE_SDK = 'https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.9.0/+esm';
+  const CLAUDE_MODEL = 'claude-opus-5-5';
+  const ai = { key: loadRaw('columbus-claude-key') || '', client: null, sdk: null, messages: [], busy: false, found: new Map(), places: new Map(), candidate: null, lastAlerts: [] };
+  const AI_SYSTEM = [
+    'Sei Jarvis, il copilota vocale di Columbus, un navigatore per auto (e a piedi). Parli italiano.',
+    'Le tue risposte vengono lette ad alta voce a chi sta guidando: frasi brevi e naturali, di norma una o due, al massimo tre. Niente elenchi, niente markdown, niente emoji, niente link.',
+    'Scrivi i numeri come si dicono: "tra 800 metri", "tra un chilometro e mezzo", "alle 20:45". Non usare abbreviazioni come km/h o min.',
+    'Ogni domanda arriva con lo stato del viaggio in <stato_viaggio> (dati in tempo reale). Usalo per rispondere senza inventare: se un dato non c\'è, dillo.',
+    'Per agire usa gli strumenti. Prima di aggiungere una tappa, cambiare percorso o destinazione chiedi conferma in una frase, a meno che chi guida l\'abbia già chiesto esplicitamente ("aggiungila", "prendilo", "portami a…").',
+    'La sicurezza viene prima: non chiedere mai a chi guida di guardare o toccare il telefono. Se una richiesta richiede attenzione, proponi di farla da fermi.',
+    'Puoi rispondere anche a domande generali, brevemente, come farebbe un buon copilota. Il tono è calmo, cortese, un po\' elegante.'
+  ].join('\n');
+  const CAT_KEYS = ['fuel', 'charging', 'parking', 'restaurant', 'cafe', 'pharmacy'];
+  const noArgs = { type: 'object', properties: {}, required: [], additionalProperties: false };
+  const AI_TOOLS = [
+    { name: 'cerca_lungo_percorso', description: 'Cerca luoghi di una categoria lungo il tratto di strada che manca (deviazione massima 5 minuti). Restituisce i risultati in ordine di strada, con un id da usare in aggiungi_tappa.', strict: true,
+      input_schema: { type: 'object', properties: { categoria: { type: 'string', enum: CAT_KEYS, description: 'fuel=benzina, charging=ricarica elettrica, parking=parcheggi, restaurant=ristoranti, cafe=caffè e bar, pharmacy=farmacie' } }, required: ['categoria'], additionalProperties: false } },
+    { name: 'aggiungi_tappa', description: 'Aggiunge come tappa un risultato di cerca_lungo_percorso e ricalcola il percorso fino alla destinazione.', strict: true,
+      input_schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
+    { name: 'controlla_percorso_piu_veloce', description: 'Chiede a Mapbox i percorsi da qui alla destinazione con il traffico attuale e dice se ce n\'è uno più veloce e di quanti minuti.', strict: true, input_schema: noArgs },
+    { name: 'prendi_percorso_piu_veloce', description: 'Passa al percorso più veloce trovato da controlla_percorso_piu_veloce.', strict: true, input_schema: noArgs },
+    { name: 'cerca_luogo', description: 'Cerca un luogo o un indirizzo per nome, vicino alla posizione attuale. Restituisce fino a 5 risultati con un id da usare in imposta_destinazione.', strict: true,
+      input_schema: { type: 'object', properties: { testo: { type: 'string' } }, required: ['testo'], additionalProperties: false } },
+    { name: 'imposta_destinazione', description: 'Cambia la destinazione del viaggio con un risultato di cerca_luogo e ricalcola il percorso da qui.', strict: true,
+      input_schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
+    { name: 'meteo_arrivo', description: 'Previsioni di pioggia all\'arrivo (e se piove adesso a destinazione).', strict: true, input_schema: noArgs },
+    { name: 'imposta_voce', description: 'Accende o spegne la voce delle indicazioni e degli avvisi.', strict: true,
+      input_schema: { type: 'object', properties: { attiva: { type: 'boolean' } }, required: ['attiva'], additionalProperties: false } },
+    { name: 'mostra_schermata', description: 'Mostra la mappa o la schermata di Jarvis.', strict: true,
+      input_schema: { type: 'object', properties: { schermata: { type: 'string', enum: ['mappa', 'jarvis'] } }, required: ['schermata'], additionalProperties: false } }
+  ];
+  async function aiClient() {
+    if (ai.client) return ai.client;
+    ai.sdk = await import(CLAUDE_SDK);
+    const Anthropic = ai.sdk.default || ai.sdk.Anthropic;
+    // dangerouslyAllowBrowser: la chiave è dell'utente e sta solo su questo telefono (mai nella pagina pubblica).
+    ai.client = new Anthropic({ apiKey: ai.key, dangerouslyAllowBrowser: true, maxRetries: 1, timeout: 45000 });
+    return ai.client;
+  }
+  // Lo stato del viaggio che accompagna ogni domanda.
+  function tripSnapshot() {
+    const s = state.sim; if (!s) return {};
+    const rem = remainingSecs(s), k = s.hudK || 1, st = s.p.steps[k], isLast = !s.p.steps[k + 1];
+    const ms = s.p.maxs && s.p.maxs[s.seg];
+    const cur = s.p.steps[Math.max(0, k - 1)];
+    return {
+      ora: fmtHM(new Date()), modo: state.mode === 'walking' ? 'a piedi' : 'in auto', simulazione: !s.real,
+      destinazione: state.dest ? state.dest.name + (state.dest.address ? ', ' + state.dest.address : '') : null,
+      tappa: state.stop ? state.stop.place.name : null,
+      arrivo: fmtHM(new Date(Date.now() + rem * 1000)), minuti_rimanenti: Math.max(1, Math.round(rem / 60)), metri_rimanenti: Math.round(s.p.total - s.t),
+      strada_attuale: cur && cur.s.name || null,
+      prossima_manovra: st ? { tra_metri: Math.round(Math.max(0, st.at - s.t)), cosa: phrase(st, false, isLast), via: streetOf(st, isLast) || null } : null,
+      limite_kmh: ms && typeof ms.speed === 'number' ? Math.round(ms.unit === 'mph' ? ms.speed * 1.609 : ms.speed) : null,
+      velocita_kmh: Math.round((s.speed || 0) * 3.6),
+      traffico_intenso_davanti: (s.p.traffic || []).filter((c) => c.at + c.len > s.t).slice(0, 4).map((c) => ({ tra_metri: Math.max(0, Math.round(c.at - s.t)), lunghezza_metri: Math.round(c.len) })),
+      segnalazioni_davanti: (s.p.incidents || []).filter((x) => x.at > s.t).slice(0, 5).map((x) => ({ tipo: INCIDENTS[x.type] || x.type, tra_metri: Math.round(x.at - s.t), strada_chiusa: x.closed, descrizione: x.desc || null })),
+      ultimi_avvisi_detti: ai.lastAlerts.slice(-3)
+    };
+  }
+  async function runTool(name, input) {
+    const s = state.sim;
+    if (!s && name !== 'imposta_voce' && name !== 'mostra_schermata') return { errore: 'Nessuna guida in corso.' };
+    switch (name) {
+      case 'cerca_lungo_percorso': {
+        const cat = CATEGORIES.find((c) => c.key === input.categoria); if (!cat) return { errore: 'categoria sconosciuta' };
+        const items = (await searchAlong(cat)).slice(0, 5);
+        ai.found.clear();
+        return { risultati: items.map((x, i) => { const id = 'r' + (i + 1); ai.found.set(id, x); const st = openStatus(x.hours); return { id, nome: x.name, indirizzo: x.address || null, tra_metri: Math.round(x.ahead), deviazione_minuti: x.detour, orari: st ? st.text : null }; }) };
+      }
+      case 'aggiungi_tappa': {
+        const x = ai.found.get(input.id); if (!x) return { errore: 'id non valido: rifai la ricerca' };
+        await addStop(x);
+        return { fatto: true, tappa: x.name, arrivo: fmtHM(new Date(Date.now() + remainingSecs(state.sim) * 1000)) };
+      }
+      case 'controlla_percorso_piu_veloce': {
+        if (state.mode !== 'driving') return { piu_veloce: false, nota: 'a piedi non serve' };
+        const r = await fasterRoute(s);
+        if (!r) return { piu_veloce: false, nota: 'il percorso attuale è già il più veloce' };
+        ai.candidate = r.route;
+        return { piu_veloce: true, risparmio_minuti: r.saving, nuovo_arrivo: fmtHM(new Date(Date.now() + r.route.duration * 1000)) };
+      }
+      case 'prendi_percorso_piu_veloce': {
+        if (!ai.candidate) return { errore: 'prima usa controlla_percorso_piu_veloce' };
+        adoptRoute(s, ai.candidate); ai.candidate = null;
+        return { fatto: true, arrivo: fmtHM(new Date(Date.now() + remainingSecs(state.sim) * 1000)) };
+      }
+      case 'cerca_luogo': {
+        const pos = s.pos || state.origin, sess = newSession();
+        const res = await fetch('https://api.mapbox.com/search/searchbox/v1/suggest?q=' + encodeURIComponent(input.testo) + '&language=it&limit=5&proximity=' + pos.join(',') + '&origin=' + pos.join(',') + '&session_token=' + sess + '&access_token=' + token);
+        if (!res.ok) return { errore: 'ricerca non riuscita' };
+        const list = ((await res.json()).suggestions || []).filter((x) => x.feature_type !== 'category' && x.feature_type !== 'brand');
+        ai.places.clear();
+        return { risultati: list.map((x, i) => { const id = 'p' + (i + 1); ai.places.set(id, { sug: x, sess }); return { id, nome: x.name, indirizzo: x.full_address || x.place_formatted || null, distanza_metri: typeof x.distance === 'number' ? Math.round(x.distance) : null }; }) };
+      }
+      case 'imposta_destinazione': {
+        const e = ai.places.get(input.id); if (!e) return { errore: 'id non valido: rifai la ricerca' };
+        const rr = await fetch('https://api.mapbox.com/search/searchbox/v1/retrieve/' + encodeURIComponent(e.sug.mapbox_id) + '?session_token=' + e.sess + '&language=it&access_token=' + token);
+        const f = rr.ok && ((await rr.json()).features || [])[0]; if (!f) return { errore: 'luogo non trovato' };
+        const place = placeFromFeature(f, e.sug);
+        const dr = await fetch(directionsUrl([s.pos || state.origin, place.coord]));
+        const r = dr.ok && ((await dr.json()).routes || [])[0]; if (!r) return { errore: 'percorso non disponibile' };
+        if (state.stop) { state.stop.marker.remove(); state.stop = null; }
+        state.dest = place; addRecent(place);
+        pin.setLngLat(place.coord).addTo(map);
+        hideDestLight(); destLight.cache = null; showDestLight(place.coord);
+        adoptRoute(s, r);
+        return { fatto: true, destinazione: place.name, arrivo: fmtHM(new Date(Date.now() + r.duration * 1000)) };
+      }
+      case 'meteo_arrivo': {
+        const w = await jvWeather(s, true);
+        return w ? { piove_adesso_a_destinazione: w.now, pioggia_all_arrivo: w.rain, ora_arrivo: fmtHM(new Date(w.arr)) } : { errore: 'meteo non disponibile' };
+      }
+      case 'imposta_voce':
+        voice.muted = !input.attiva; store('columbus-voice-muted', voice.muted); paintVoiceBtn();
+        return { fatto: true };
+      case 'mostra_schermata':
+        jvOpen(input.schermata === 'jarvis');
+        return { fatto: true };
+    }
+    return { errore: 'strumento sconosciuto' };
+  }
+  // Una domanda a Claude: ciclo domanda → strumenti → risposta (al massimo 6 passaggi).
+  async function jvAsk(question) {
+    if (ai.busy) return;
+    const s = state.sim; if (!s) return;
+    ai.busy = true;
+    const keep = ai.messages.length;
+    jvSetState('think'); jvCaption('Ci penso…', false);
+    try {
+      const client = await aiClient();
+      const Anthropic = ai.sdk.default || ai.sdk.Anthropic;
+      ai.messages.push({ role: 'user', content: '<stato_viaggio>' + JSON.stringify(tripSnapshot()) + '</stato_viaggio>\n' + question });
+      let answered = false;
+      for (let i = 0; i < 6 && !answered; i++) {
+        const res = await client.beta.messages.create({
+          model: CLAUDE_MODEL, max_tokens: 8000,
+          output_config: { effort: 'low' },                       // risposte rapide: è una conversazione in auto
+          betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default', // se il modello rifiuta, un altro risponde
+          system: [{ type: 'text', text: AI_SYSTEM, cache_control: { type: 'ephemeral' } }],
+          tools: AI_TOOLS,
+          messages: ai.messages
+        });
+        if (state.sim !== s) return;
+        ai.messages.push({ role: 'assistant', content: res.content }); // tutto il contenuto, così com'è
+        if (res.stop_reason === 'refusal') { jvSay('Su questo non posso aiutarti.'); answered = true; break; }
+        if (res.stop_reason === 'tool_use') {
+          const results = [];
+          for (const b of res.content) {
+            if (b.type !== 'tool_use') continue;
+            try { results.push({ type: 'tool_result', tool_use_id: b.id, content: JSON.stringify(await runTool(b.name, b.input || {})) }); }
+            catch (e) { results.push({ type: 'tool_result', tool_use_id: b.id, content: 'Errore: ' + e.message, is_error: true }); }
+          }
+          ai.messages.push({ role: 'user', content: results }); // tutti i risultati in un solo messaggio
+          continue;
+        }
+        const text = res.content.filter((b) => b.type === 'text').map((b) => b.text).join(' ').replace(/\s+/g, ' ').trim();
+        jvSay(text || 'Fatto.');
+        answered = true;
+      }
+      if (!answered) jvSay('Ci ho messo troppo: riprova con una domanda più semplice.');
+    } catch (e) {
+      ai.messages.length = keep; // il turno non è andato a buon fine: lo togliamo per non lasciare la conversazione a metà
+      const A = ai.sdk && (ai.sdk.default || ai.sdk.Anthropic);
+      if (A && e instanceof A.AuthenticationError) jvSay('La chiave di Claude non è valida. Controllala nelle opzioni.');
+      else if (A && e instanceof A.RateLimitError) jvSay('Claude è molto occupato in questo momento. Riprova tra poco.');
+      else { jvSay('Non riesco a raggiungere Claude. Uso le risposte rapide.'); setTimeout(() => jvCommand(question, true), 3500); }
+    } finally { ai.busy = false; if (jarvis.state === 'think') jvSetState('idle'); }
+  }
+  // Ricerca lungo il percorso (usata da Jarvis e dagli strumenti di Claude).
+  async function searchAlong(cat, limit = 10) {
+    const s = state.sim;
+    const route = encodePolyline6(routeAhead(s));
+    const ids = await categoryIdsFor(cat);
+    let feats = [];
+    for (const id of ids) {
+      const res = await fetch('https://api.mapbox.com/search/searchbox/v1/category/' + encodeURIComponent(id) + '?language=it&limit=' + limit + '&sar_type=isochrone&route_geometry=polyline6&time_deviation=' + SAR_DETOUR_MIN + '&route=' + encodeURIComponent(route) + '&access_token=' + token);
+      if (!res.ok) continue;
+      feats = (await res.json()).features || [];
+      if (feats.length) break;
+    }
+    return feats.map((f) => { const pl = placeFromFeature(f), w = alongRoute(s, pl.coord); return Object.assign(pl, { ahead: w.at - s.t, detour: Math.max(1, Math.round((2 * w.off) / 8.3 / 60)) }); })
+      .filter((x) => x.ahead > 60).sort((a, b) => a.ahead - b.ahead);
+  }
+  // Percorso più veloce da qui (per Claude): restituisce il migliore se fa risparmiare almeno 2 minuti.
+  async function fasterRoute(s) {
+    const wps = [s.pos].concat(state.stop ? [state.stop.place.coord] : [], [state.dest.coord]);
+    const bearings = s.course !== null ? '&bearings=' + Math.round(s.course) + ',45' + ';'.repeat(wps.length - 1) : '';
+    const res = await fetch(directionsUrl(wps, (wps.length === 2 ? '&alternatives=true' : '') + bearings));
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const rs = (await res.json()).routes || [];
+    if (!rs.length) return null;
+    const best = rs.reduce((a, b) => (b.duration < a.duration ? b : a));
+    const saving = Math.round((remainingSecs(s) - best.duration) / 60);
+    return saving >= 2 && !sameAsCurrent(s, best) ? { route: best, saving } : null;
+  }
+  function saveClaudeKey(k) {
+    ai.key = (k || '').trim(); ai.client = null;
+    try { if (ai.key) localStorage.setItem('columbus-claude-key', ai.key); else localStorage.removeItem('columbus-claude-key'); } catch (e) {}
+    paintClaude();
+  }
+  function paintClaude() {
+    const st = $('#claudeState'); if (st) st.textContent = ai.key ? 'Attivo: Jarvis risponde con Claude Opus 5.5.' : 'Non attivo: Jarvis usa le risposte rapide.';
+    const inp = $('#claudeKey'); if (inp) inp.value = ai.key ? ai.key.slice(0, 10) + '…' + ai.key.slice(-4) : '';
   }
   // ---- Microfono: ascolta solo la parola "Jarvis" e il comando che segue ----
   function micWanted() { return jarvis.mic && state.phase === 'nav' && !jarvis.speaking; }
@@ -3281,12 +3487,12 @@ window.addEventListener('DOMContentLoaded', () => {
       // Energia: parla (pulsa con la voce), avvisa, ascolta; a riposo un respiro lento.
       // Mentre parla: una pulsazione lenta e regolare (circa 1,1 s), non uno sfarfallio.
       const breath = 0.06 + 0.06 * Math.sin(now / 1000 * 2 * Math.PI / 7);
-      const want = jarvis.speaking ? 0.32 + 0.12 * Math.sin(now / 1000 * 2 * Math.PI / 1.1) : jarvis.state === 'alert' ? 0.3 : jarvis.state === 'listen' ? 0.22 : breath;
+      const want = jarvis.speaking ? 0.32 + 0.12 * Math.sin(now / 1000 * 2 * Math.PI / 1.1) : jarvis.state === 'alert' ? 0.3 : jarvis.state === 'listen' ? 0.22 : jarvis.state === 'think' ? 0.2 + 0.06 * Math.sin(now / 1000 * 2 * Math.PI / 2.2) : breath;
       sphere.energy += (want - sphere.energy) * Math.min(1, dt * 2.5);
       sphere.listen += ((jarvis.state === 'listen' ? 1 : 0) - sphere.listen) * Math.min(1, dt * 3);
       // Il tempo delle onde avanza un poco per volta (prima era tempo totale × velocità: salti enormi).
       sphere.time = (sphere.time || 0) + dt * (1 + sphere.energy * 0.8);
-      if (!reduceMotion) sphere.rot += dt * (0.16 + sphere.energy * 0.18);
+      if (!reduceMotion) sphere.rot += dt * (0.16 + sphere.energy * 0.18 + (jarvis.state === 'think' ? 0.35 : 0)); // mentre pensa gira un po' più svelta
       gl.viewport(0, 0, cv.width, cv.height);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform1f(sphere.u.u_t, reduceMotion ? 0 : sphere.time);
@@ -3517,7 +3723,8 @@ window.addEventListener('DOMContentLoaded', () => {
     voice.urls.clear();
     renderVoices();
   };
-  $('#optsBtn').onclick = () => { paintOptions(); $('#optsOverlay').hidden = false; };
+  $('#optsBtn').onclick = () => { paintOptions(); paintClaude(); $('#optsOverlay').hidden = false; };
+  $('#claudeSave').onclick = () => { const v = $('#claudeKey').value.trim(); if (v.includes('…')) return; saveClaudeKey(v); };
   $('#optVoice').onclick = () => { $('#optsOverlay').hidden = true; $('#voiceOverlay').hidden = false; renderVoices(); };
   $('#viewBtn').onclick = () => setView2d(!state.view2d);
   $('#mapBtn').onclick = () => setSatellite(!state.satellite);
@@ -3531,6 +3738,13 @@ window.addEventListener('DOMContentLoaded', () => {
   // Link di configurazione: …/#voce=CHIAVE salva la chiave su questo telefono, la toglie subito
   // dall'indirizzo e apre la scelta della voce. La parte dopo "#" non viene mai inviata ai server.
   (() => {
+    const c = location.hash.match(/^#claude=(sk-ant-[A-Za-z0-9_-]{20,})$/);
+    if (c) {
+      saveClaudeKey(c[1]);
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+      paintOptions(); $('#optsOverlay').hidden = false;
+      return;
+    }
     const m = location.hash.match(/^#voce=([A-Za-z0-9_-]{20,})$/);
     if (!m) return;
     voice.key = m[1];
