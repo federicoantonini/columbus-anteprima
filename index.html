@@ -3031,7 +3031,7 @@ window.addEventListener('DOMContentLoaded', () => {
     jarvis.eta = Date.now() + r.duration * 1000;
   }
   // Meteo all'arrivo (Open-Meteo, gratuito e senza chiave): pioggia nel quarto d'ora dell'arrivo.
-  async function jvWeather(s) {
+  async function jvWeather(s, ask) {
     try {
       const d = state.dest.coord;
       const res = await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + d[1].toFixed(3) + '&longitude=' + d[0].toFixed(3) + '&current=precipitation&minutely_15=precipitation&forecast_minutely_15=12&timezone=auto');
@@ -3041,25 +3041,78 @@ window.addEventListener('DOMContentLoaded', () => {
       const T = (w.minutely_15 && w.minutely_15.time) || [], R = (w.minutely_15 && w.minutely_15.precipitation) || [];
       let rain = 0;
       T.forEach((t, i) => { if (Math.abs(new Date(t).getTime() - arr) <= 20 * 60000) rain = Math.max(rain, R[i] || 0); });
-      if (w.current && w.current.precipitation > 0.1) enqueue({ id: 'rain-now', prio: 1, text: 'Sta piovendo dove stai andando.' });
+      const now = !!(w.current && w.current.precipitation > 0.1);
+      if (ask) return { now, rain: rain >= 0.2, arr };
+      if (now) enqueue({ id: 'rain-now', prio: 1, text: 'Sta piovendo dove stai andando.' });
       else if (rain >= 0.2) enqueue({ id: 'rain-arr', prio: 1, text: 'Pioggia prevista all\'arrivo, verso le ' + fmtHM(new Date(arr)) + '.' });
     } catch (e) {}
+    return null;
   }
   // ---- Comandi a voce, dopo "Jarvis" ----
   function jvCommand(raw) {
-    const t = fold(raw).replace(/[.,!?]/g, ' ').replace(/\s+/g, ' ').trim();
+    const t = fold(raw).replace(/[.,!?;:"«»]/g, ' ').replace(/\s+/g, ' ').trim();
     if (!t) { jvCaption('Dimmi.', false); return; }
     if (jarvis.pending && /(^| )(si|ok|va bene|vai|prendilo|accetto|certo|fallo|d'accordo)( |$)/.test(t)) return jvAnswer(true);
     if (jarvis.pending && /(^| )(no|lascia|annulla|non serve|resta|lascia stare)( |$)/.test(t)) return jvAnswer(false);
-    if (/quanto manca|a che ora|arriv|come va|situazione|traffico|novita/.test(t)) return jvStatus();
+    // Domande sul viaggio (l'ordine conta: prima le più specifiche).
+    if (/incident|sinistr|lavori|cantier|chius|segnalaz|problem|ostacol|pericol|blocc|deviaz/.test(t)) return jvIncidents();
+    if (/traffic|coda|code\b|rallent|ingorg|intasat/.test(t)) return jvTraffic();
+    if (/che tempo fa|meteo|piov|pioggia|nevic|temporal/.test(t)) return jvWeatherSay();
+    if (/limite|velocita massima|quanto posso andare/.test(t)) return jvLimit();
+    if (/prossima|svolta|dove giro|dove devo|indicazion|poi dove|e adesso/.test(t)) return jvNext();
+    if (/dove (sono|siamo)|che (strada|via)|in che via/.test(t)) return jvWhere();
+    if (/quanto manca|a che ora|arriv|quanto tempo|come va|situazione|novita|riassunto|tutto bene/.test(t)) return jvStatus();
     if (/mappa|chiudi|esci/.test(t)) { jvOpen(false); return; }
     if (/schermo|modalita|apri|mostrati/.test(t)) { jvOpen(true); return; }
     if (/silenzio|zitto|basta|muto|non parlare/.test(t)) { voice.muted = true; store('columbus-voice-muted', true); paintVoiceBtn(); jvCaption('Va bene, resto in silenzio.', false); return; }
     if (/parla|riattiva la voce|voce/.test(t)) { voice.muted = false; store('columbus-voice-muted', false); paintVoiceBtn(); return jvSay('Eccomi.'); }
     if (/ricalcola|piu veloce|alternativ|percorso migliore|strada migliore/.test(t)) { jvSay('Controllo se c\'è una strada più veloce.'); if (state.sim) jvRouteCheck(state.sim, true); return; }
-    const cat = CATEGORIES.find((c) => c.words.concat([c.label, c.title]).some((w) => t.includes(fold(w))));
+    // Categorie: parole intere (così "bar" non scatta dentro "barriera").
+    const words = ' ' + t + ' ';
+    const cat = CATEGORIES.find((c) => c.words.concat([c.label, c.title]).some((w) => words.includes(' ' + fold(w) + ' ') || words.includes(' ' + fold(w) + 'i ')));
     if (cat) return jvFind(cat);
-    jvSay('Posso dirti quanto manca, cercare benzina o un bar sul percorso, o trovare una strada più veloce.');
+    jvSay('Non ho capito. Puoi chiedermi se ci sono incidenti o traffico, quanto manca, la prossima svolta, o un benzinaio sul percorso.');
+  }
+  function jvIncidents() {
+    const s = state.sim; if (!s) return;
+    if (state.mode !== 'driving') return jvSay('A piedi non ricevo segnalazioni sul percorso.');
+    const list = (s.p.incidents || []).filter((x) => x.at > s.t).sort((a, b) => a.at - b.at);
+    if (!list.length) jvSay('Nessun incidente né lavori segnalati sul percorso.');
+    else jvSay((list.length === 1 ? 'Sì, una segnalazione: ' : 'Sì, ' + list.length + ' segnalazioni. La prima: ') + (INCIDENTS[list[0].type] || 'segnalazione').toLowerCase() + ' tra ' + spoken(nice(list[0].at - s.t)) + (list[0].closed ? ', con la strada chiusa.' : '.'));
+    if (performance.now() - jarvis.lastCheck > 60000) { jarvis.lastCheck = performance.now(); jvRouteCheck(s); } // dati freschi per la prossima volta
+  }
+  function jvTraffic() {
+    const s = state.sim; if (!s) return;
+    if (state.mode !== 'driving') return jvSay('A piedi il traffico non conta.');
+    const tr = (s.p.traffic || []).filter((c) => c.at + c.len > s.t);
+    if (!tr.length) return jvSay('Traffico scorrevole fino all\'arrivo.');
+    const c = tr[0], d = c.at - s.t;
+    jvSay(d <= 0 ? 'Sei già nel traffico: ancora circa ' + spoken(nice(c.at + c.len - s.t)) + '.' : 'Traffico intenso tra ' + spoken(nice(d)) + ', per circa ' + spoken(nice(c.len)) + '.' + (tr.length > 1 ? ' Poi altri ' + (tr.length - 1) + ' tratti rallentati.' : ''));
+  }
+  function jvLimit() {
+    const s = state.sim; if (!s) return;
+    const ms = s.p.maxs && s.p.maxs[s.seg];
+    const lim = ms && typeof ms.speed === 'number' ? Math.round(ms.unit === 'mph' ? ms.speed * 1.609 : ms.speed) : null;
+    jvSay(lim ? 'Il limite qui è ' + lim + ' all\'ora.' : 'Non conosco il limite di questa strada.');
+  }
+  function jvNext() {
+    const s = state.sim; if (!s) return;
+    const k = s.hudK || 1, st = s.p.steps[k], isLast = !s.p.steps[k + 1];
+    if (!st) return;
+    jvSay('Tra ' + spoken(nice(Math.max(10, st.at - s.t))) + ', ' + phrase(st, false, isLast) + '.');
+  }
+  function jvWhere() {
+    const s = state.sim; if (!s) return;
+    const st = s.p.steps[Math.max(0, (s.hudK || 1) - 1)];
+    const name = st && st.s.name;
+    jvSay(name ? 'Sei in ' + name + '.' : 'Non so il nome di questa strada.');
+  }
+  async function jvWeatherSay() {
+    const s = state.sim; if (!s) return;
+    jvCaption('Controllo il meteo all\'arrivo…', false);
+    const w = await jvWeather(s, true);
+    if (!w) return jvSay('Ora non riesco a controllare il meteo.');
+    jvSay(w.now ? 'Sta piovendo dove stai andando.' : w.rain ? 'Pioggia prevista all\'arrivo, verso le ' + fmtHM(new Date(w.arr)) + '.' : 'All\'arrivo non è prevista pioggia.');
   }
   async function jvFind(cat) {
     const s = state.sim; if (!s) return;
@@ -3226,14 +3279,17 @@ window.addEventListener('DOMContentLoaded', () => {
       if (now - last < 33) return; // 30 fotogrammi al secondo
       const dt = Math.min(0.1, (now - last) / 1000); last = now;
       // Energia: parla (pulsa con la voce), avvisa, ascolta; a riposo un respiro lento.
+      // Mentre parla: una pulsazione lenta e regolare (circa 1,1 s), non uno sfarfallio.
       const breath = 0.06 + 0.06 * Math.sin(now / 1000 * 2 * Math.PI / 7);
-      const want = jarvis.speaking ? 0.55 + 0.45 * Math.abs(Math.sin(now / 95) * Math.sin(now / 241)) : jarvis.state === 'alert' ? 0.5 : jarvis.state === 'listen' ? 0.35 : breath;
-      sphere.energy += (want - sphere.energy) * Math.min(1, dt * 6);
-      sphere.listen += ((jarvis.state === 'listen' ? 1 : 0) - sphere.listen) * Math.min(1, dt * 4);
-      if (!reduceMotion) sphere.rot += dt * (0.16 + sphere.energy * 0.5);
+      const want = jarvis.speaking ? 0.32 + 0.12 * Math.sin(now / 1000 * 2 * Math.PI / 1.1) : jarvis.state === 'alert' ? 0.3 : jarvis.state === 'listen' ? 0.22 : breath;
+      sphere.energy += (want - sphere.energy) * Math.min(1, dt * 2.5);
+      sphere.listen += ((jarvis.state === 'listen' ? 1 : 0) - sphere.listen) * Math.min(1, dt * 3);
+      // Il tempo delle onde avanza un poco per volta (prima era tempo totale × velocità: salti enormi).
+      sphere.time = (sphere.time || 0) + dt * (1 + sphere.energy * 0.8);
+      if (!reduceMotion) sphere.rot += dt * (0.16 + sphere.energy * 0.18);
       gl.viewport(0, 0, cv.width, cv.height);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.uniform1f(sphere.u.u_t, reduceMotion ? 0 : (now - sphere.t0) / 1000 * (1 + sphere.energy * 1.6));
+      gl.uniform1f(sphere.u.u_t, reduceMotion ? 0 : sphere.time);
       gl.uniform1f(sphere.u.u_e, sphere.energy);
       gl.uniform1f(sphere.u.u_rot, sphere.rot);
       gl.uniform1f(sphere.u.u_listen, sphere.listen);
