@@ -381,6 +381,8 @@ body.deep .deep-badge { display: block; }
 /* Copertina: COLUMBUS grande e dorato su una rosa dei venti tenue, che si assesta come un ago che trova il nord. */
 #map .mapboxgl-canvas { transition: opacity .17s ease; }
 #map.hop .mapboxgl-canvas { opacity: .15; }
+#map.preload .mapboxgl-canvas, #map.preload .mapboxgl-marker { opacity: 0; }
+#map .mapboxgl-marker { transition: opacity .17s ease; }
 #splash { position: absolute; inset: 0; z-index: 8; overflow: hidden; display: flex; align-items: center; justify-content: center; transition: opacity 1s ease;
   background: radial-gradient(circle at 50% 46%, #141824 0%, #0A0D14 48%, #05070B 100%); }
 #splash.gone { opacity: 0; pointer-events: none; }
@@ -629,6 +631,7 @@ body.deep .deep-badge { display: block; }
           <li>Copertina: COLUMBUS grande e dorato tra due lunghi filetti, su una rosa dei venti che si assesta verso nord</li>
           <li>Ottimizzazione: onda disegnata da uno shader, mappa a risoluzione 2×, ombre più leggere in guida, molto meno lavoro a ogni fotogramma</li>
           <li>Caricamento più rapido: salto diretto (con dissolvenza) verso i luoghi lontani, alberi 3D facoltativi</li>
+          <li>"Percorso" immediato: il percorso si calcola già all'apertura della scheda e la vista d'insieme si precarica prima di allontanarsi</li>
           <li>Freccia stabile in guida e mappa che ruota senza scatti; tolta la notte fonda (di notte resta la notte)</li>
         </ul>
       </div>
@@ -2148,6 +2151,7 @@ window.addEventListener('DOMContentLoaded', () => {
   function showPlace() {
     const pl = state.place;
     addRecent(pl);
+    setTimeout(() => { if (state.place === pl && state.phase === 'place') routesFor(pl); }, 250); // percorso in anticipo
     show('place');
     $('#placeCat').innerHTML = esc(pl.category);
     $('#placeName').textContent = pl.name;
@@ -2195,11 +2199,24 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!data.routes || !data.routes.length) throw new Error(data.message || 'nessun percorso');
     return data.routes;
   }
+  // Percorsi calcolati in anticipo: appena si apre la scheda di un luogo chiediamo già il percorso,
+  // così "Percorso" risponde subito. Valgono 2 minuti (il traffico cambia), per lo stesso mezzo e punto di partenza.
+  let routeCache = null;
+  const routeKey = (place) => state.mode + '|' + place.coord.map((v) => v.toFixed(5)).join(',') + '|' + state.origin.map((v) => v.toFixed(3)).join(',');
+  function routesFor(place) {
+    const key = routeKey(place);
+    if (!routeCache || routeCache.key !== key || Date.now() - routeCache.t > 120000) {
+      const pr = fetchRoutes(state.origin, place.coord);
+      routeCache = { key, pr, t: Date.now() };
+      pr.catch(() => { if (routeCache && routeCache.pr === pr) routeCache = null; });
+    }
+    return routeCache.pr;
+  }
   async function choose(place) {
     if (state.phase === 'search') $('#searchHint').textContent = 'Traccio la rotta…';
     if (state.phase === 'place') $('#placeRoute').disabled = true;
     try {
-      state.routes = await fetchRoutes(state.origin, place.coord);
+      state.routes = await routesFor(place);
       state.dest = place;
       addRecent(place);
       state.sel = 0;
@@ -2275,15 +2292,50 @@ window.addEventListener('DOMContentLoaded', () => {
     setTrim.last = v;
     ROUTE_LAYERS.forEach((id) => { if (map.getLayer(id)) map.setPaintProperty(id, 'line-trim-offset', [0, v]); });
   }
-  function openPreview() {
+  // Anteprima: le schede (tempi, km) compaiono subito; la mappa intanto si oscura un istante e carica
+  // di nascosto la vista d'insieme del percorso. Quando le tessere sono arrivate torna dov'era e si
+  // allontana fino al percorso già pronto, poi il filo d'oro si traccia.
+  let previewSeq = 0;
+  async function openPreview() {
+    const seq = ++previewSeq;
     clearCategoryPins(); state.category = null;
     show('preview');
     $('#destName').textContent = state.dest.name;
     $('#destAddr').textContent = state.dest.address;
-    pin.setLngLat(state.dest.coord).addTo(map);
     renderOptions();
+    const el = map.getContainer();
+    if (!reduceMotion) {
+      const start = { center: map.getCenter(), zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch(), padding: map.getPadding() };
+      await new Promise((r) => requestAnimationFrame(r)); // le schede sono al loro posto: si può misurare lo spazio libero
+      const target = fitCamera(routePoints(), $('#preview .head'), $('#preview .bottom'), { pitch: 30, maxZoom: 17, rotate: true });
+      el.classList.add('preload');
+      await new Promise((r) => setTimeout(r, 180));
+      // Se intanto si è premuto "Parti" (o si è tornati indietro): niente attesa, percorso subito.
+      const bail = () => { el.classList.remove('preload'); if (state.phase === 'nav') { pin.setLngLat(state.dest.coord).addTo(map); drawRoutes(); } };
+      if (seq !== previewSeq || state.phase !== 'preview') return bail();
+      map.jumpTo(target);
+      await tilesReady(3000);
+      if (seq !== previewSeq || state.phase !== 'preview') return bail();
+      map.jumpTo(start);
+      el.classList.remove('preload');
+    }
+    pin.setLngLat(state.dest.coord).addTo(map);
     drawRoutes(true);
-    requestAnimationFrame(() => fitRoute(1800));
+    requestAnimationFrame(() => fitRoute(1500));
+  }
+  // Aspetta che le tessere della vista attuale siano caricate (al massimo maxMs).
+  function tilesReady(maxMs) {
+    return new Promise((res) => {
+      const t0 = performance.now(); let frames = 0;
+      const check = () => {
+        frames++;
+        let ok = false; try { ok = frames > 3 && map.areTilesLoaded(); } catch (e) { ok = true; }
+        if (ok || performance.now() - t0 > maxMs) return res();
+        requestAnimationFrame(check);
+      };
+      try { map.triggerRepaint(); } catch (e) {}
+      requestAnimationFrame(check);
+    });
   }
   // Inquadra il percorso nello spazio libero tra intestazione e schede, con il 5% di margine.
   // Prova diverse rotazioni della mappa e tiene quella che lo mostra più grande
@@ -2298,12 +2350,17 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   function fitRoute(duration) {
     if (!state.routes.length) return;
-    const pts = state.routes[state.sel].geometry.coordinates.concat([state.origin, state.dest.coord]);
-    fitPoints(pts, $('#preview .head'), $('#preview .bottom'), duration, { pitch: 30, maxZoom: 17, rotate: true });
+    fitPoints(routePoints(), $('#preview .head'), $('#preview .bottom'), duration, { pitch: 30, maxZoom: 17, rotate: true });
   }
+  function routePoints() { return state.routes[state.sel].geometry.coordinates.concat([state.origin, state.dest.coord]); }
   // Inquadra dei punti nello spazio libero tra un elemento in alto e uno in basso (5% di margine).
   // Con rotate prova diverse rotazioni della mappa e tiene quella che li mostra più grandi.
   function fitPoints(lngLats, topEl, bottomEl, duration, opts) {
+    const cam = fitCamera(lngLats, topEl, bottomEl, opts);
+    map.easeTo(Object.assign(cam, { duration }));
+    liftMapControls(bottomEl);
+  }
+  function fitCamera(lngLats, topEl, bottomEl, opts) {
     const pts = lngLats.map(mercator);
     const { padding, W, H } = freePadding(topEl, bottomEl);
     const availW = Math.max(60, W - padding.left - padding.right), availH = Math.max(60, H - padding.top - padding.bottom);
@@ -2323,8 +2380,7 @@ window.addEventListener('DOMContentLoaded', () => {
         best = { score, zoom, bearing: b, center: unmercator([cx * c - cy * sn, cx * sn + cy * c]) };
       }
     }
-    map.easeTo({ center: best.center, zoom: best.zoom, bearing: best.bearing, pitch: PITCH, padding, duration });
-    liftMapControls(bottomEl);
+    return { center: best.center, zoom: best.zoom, bearing: best.bearing, pitch: PITCH, padding };
   }
   // Il logo e l'attribuzione di Mapbox devono restare visibili: li alziamo sopra le schede.
   function liftMapControls(el) {
